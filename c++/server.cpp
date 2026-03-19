@@ -1,6 +1,6 @@
 // server_vs.cpp
-// UDP-сервер, совместимый с MSVC (Visual Studio).
-// Требуется: --port <port> --dest-ip <ip> и (--src-dir <path> или --files "<path1>;<path2>")
+// UDP-СЃРµСЂРІРµСЂ, СЃРѕРІРјРµСЃС‚РёРјС‹Р№ СЃ MSVC (Visual Studio).
+// РўСЂРµР±СѓРµС‚СЃСЏ: --port <port> --dest-ip <ip> Рё (--src-dir <path> РёР»Рё --files "<path1>;<path2>")
 
 #include <iostream>
 #include <fstream>
@@ -116,7 +116,7 @@ static void closeSockets() {
 #if defined(_WIN32) || defined(_WIN64)
     WSACleanup();
 #else
-    // ничего
+    // РЅРёС‡РµРіРѕ
 #endif
 }
 

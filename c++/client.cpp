@@ -1,5 +1,5 @@
 // client_vs.cpp
-// UDP-клиент, MSVC-совместимый.
+// UDP-, MSVC-.
 
 #include <iostream>
 #include <fstream>
@@ -32,7 +32,7 @@ static bool ensureDir(const string& path) {
     catch (...) { return false; }
 }
 
-// Простейший разбор manifest без внешних зависимостей
+//   manifest   
 static bool parseManifest(const string& s, vector<pair<string, uint64_t>>& out) {
     auto posFiles = s.find("\"files\"");
     if (posFiles == string::npos) return false;
@@ -97,7 +97,7 @@ static void cleanupSockets() {
 #if defined(_WIN32) || defined(_WIN64)
     WSACleanup();
 #else
-    // ничего
+    // 
 #endif
 }
 
