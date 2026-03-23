@@ -1,450 +1,210 @@
 #include <iostream>
-#include <fstream>
 #include <sstream>
+#include <fstream>
 #include <string>
 #include <vector>
-#include <algorithm>
-#include <cstdint>
 #include <cstring>
+#include <chrono>
+#include <iomanip>
 #include <filesystem>
 
-#if defined(_WIN32) || defined(_WIN64)
-#define NOMINMAX
+#ifdef _WIN32
 #include <winsock2.h>
-#include <ws2tcpip.h>
+#include <ws2tcpip.h>  // Обязательно для inet_pton/InetPton
+#include <windows.h>
+#include <winsock2.h>
 #pragma comment(lib, "ws2_32.lib")
-typedef int socklen_t;
 #else
-#include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
-#include <arpa/inet.h>
 #include <unistd.h>
+#define closesocket close
 #endif
 
-// ---------- filesystem compatibility wrapper ----------
-#ifndef FS_COMPATIBILITY
-#define FS_COMPATIBILITY
-
-#if defined(__has_include)
-#if __has_include(<filesystem>)
-#include <filesystem>
 namespace fs = std::filesystem;
-#elif __has_include(<experimental/filesystem>)
-#include <experimental/filesystem>
-namespace fs = std::experimental::filesystem;
-#else
-#error "Filesystem library is not available. Please enable C++17 or install Boost."
-#endif
-#else
-  // По умолчанию попробуем подключить обычный <filesystem> (если компилятор поддерживает)
-#include <filesystem>
-namespace fs = std::filesystem;
-#endif
 
-#endif // FS_COMPATIBILITY
-// ---------------------------------------------------------
+const int DEFAULT_PORT = 9000;
+const std::string DEFAULT_IP = "127.0.0.1";
+const size_t CHUNK_SIZE = 1472; // MTU 1500 - заголовки
+const int PROGRESS_BAR_WIDTH = 20;
 
-using namespace std;
+void collect_files(const std::string& path, std::vector<std::string>& files) {
+    try {
+        fs::path p(path);
 
-// Константы передачи
-static const int CHUNK_SIZE = 4096;
-static const int MAX_RETRIES = 3;
-static const int DELAY_MS = 200;
-
-// Экранирование строк для JSON
-static string jsonEscape(const string& s) {
-    string out;
-    for (char c : s) {
-        switch (c) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default: out += c;
+        if (fs::exists(p)) {
+            if (fs::is_directory(p)) {
+                // Рекурсивный обход директории
+                for (const auto& entry : fs::recursive_directory_iterator(p)) {
+                    if (fs::is_regular_file(entry.path())) {
+                        files.push_back(entry.path().string());
+                    }
+                }
+            }
+            else if (fs::is_regular_file(p)) {
+                // Если это файл, добавляем его напрямую
+                files.push_back(p.string());
+            }
+        }
+        else {
+            std::cerr << "Warning: Path does not exist: " << path << "\n";
         }
     }
-    return out;
-}
-
-// CRC32 (табличного алгоритма без таблицы, поэтапная сборка)
-static uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            if (crc & 1) crc = (crc >> 1) ^ 0xEDB88320;
-            else crc >>= 1;
-        }
+    catch (const fs::filesystem_error& ex) {
+        std::cerr << "Error accessing path " << path << ": " << ex.what() << "\n";
     }
-    return crc;
 }
-
-static uint32_t computeFileCRC32(const string& path) {
-    ifstream in(path, ios::binary);
-    if (!in) return 0;
-    uint32_t crc = 0xFFFFFFFF;
-    char buf[4096];
-    while (in) {
-        in.read(buf, sizeof(buf));
-        streamsize n = in.gcount();
-        if (n > 0) crc = crc32_update(crc, reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+// Функция для отрисовки прогресс‑бара (ASCII‑версия)
+std::string draw_progress_bar(double progress) {
+    int filled = static_cast<int>(PROGRESS_BAR_WIDTH * progress);
+    std::string bar = "[";
+    for (int i = 0; i < PROGRESS_BAR_WIDTH; ++i) {
+        if (i < filled) bar += "=";
+        else if (i == filled) bar += ">";
+        else bar += " ";
     }
-    return crc ^ 0xFFFFFFFF;
+    bar += "]";
+    return bar;
 }
 
-// Заголовок данных: DATA|<name_len>|<name>|<offset>|<chunk_size>\n
-static string makeDataHeader(const string& name, uint64_t offset, uint32_t chunkSize) {
-    ostringstream oss;
-    oss << "DATA|" << name.size() << "|" << name << "|" << offset << "|" << chunkSize << "\n";
+
+// Конвертация размера в читаемый формат
+std::string format_size(size_t bytes) {
+    const char* units[] = { "B", "KB", "MB", "GB" };
+    int unit_index = 0;
+    double size = bytes;
+    while (size >= 1024 && unit_index < 3) {
+        size /= 1024;
+        ++unit_index;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1) << size << " " << units[unit_index];
     return oss.str();
 }
 
-// Sleep-политика (кросс-платформенная)
-static void sleepMs(int ms) {
-#if defined(_WIN32) || defined(_WIN64)
-    Sleep(ms);
-#else
-    usleep(ms * 1000);
-#endif
-}
-
-// Открытие и закрытие сокетов
-static bool initSockets() {
-#if defined(_WIN32) || defined(_WIN64)
+void send_file(const std::string& ip, int port, const std::string& file_path, int file_number) {
+#ifdef _WIN32
     WSADATA wsa;
-    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-#else
-    return true;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-}
 
-static void closeSockets() {
-#if defined(_WIN32) || defined(_WIN64)
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in server{};
+    server.sin_family = AF_INET;
+    server.sin_port = htons(port);
+
+    // Используем inet_pton с проверкой
+    int result = inet_pton(AF_INET, ip.c_str(), &server.sin_addr);
+    if (result != 1) {
+        std::cerr << "Error: Invalid IP address: " << ip << "\n";
+        closesocket(sock);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return;
+    }
+
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "Error: Cannot open file " << file_path << "\n";
+        return;
+    }
+
+    fs::path full_path(file_path);
+    std::string filename = full_path.filename().string();
+
+    // Сначала отправляем длину пути и сам путь
+    uint32_t path_len = static_cast<uint32_t>(filename.length());
+    sendto(sock, (char*)&path_len, sizeof(path_len), 0,
+        (sockaddr*)&server, sizeof(server));
+    sendto(sock, filename.c_str(), path_len, 0,
+        (sockaddr*)&server, sizeof(server));
+
+    ifs.seekg(0, std::ios::end);
+    size_t file_size = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+
+    // Отправляем размер файла
+    sendto(sock, (char*)&file_size, sizeof(file_size), 0,
+        (sockaddr*)&server, sizeof(server));
+
+    std::vector<char> buffer(CHUNK_SIZE);
+    size_t total_sent = 0;
+    auto start_time = std::chrono::steady_clock::now();
+
+    std::cout << file_number << ". Sending " << filename << ": ";
+
+    while (ifs.read(buffer.data(), CHUNK_SIZE) || ifs.gcount() > 0) {
+        size_t bytes_to_send = ifs.gcount();
+        sendto(sock, buffer.data(), bytes_to_send, 0,
+            (sockaddr*)&server, sizeof(server));
+
+        total_sent += bytes_to_send;
+        double progress = (double)total_sent / file_size;
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_time).count();
+        double speed = elapsed > 0 ? (total_sent / (elapsed / 1000.0) / 1024) : 0; // КБ/с
+
+        // Очищаем строку и рисуем новый прогресс‑бар
+        std::cout << "\r" << file_number << ". Sending " << filename << ": "
+            << draw_progress_bar(progress)
+            << " " << format_size(total_sent) << " | "
+            << std::fixed << std::setprecision(1)
+            << (progress * 100) << "% | "
+            << std::setprecision(1) << speed << " KB/s"
+            << std::flush;
+    }
+
+    ifs.close();
+    closesocket(sock);
+#ifdef _WIN32
     WSACleanup();
-#else
-    // ничего
 #endif
+    std::cout << "\nFile " << filename << " sent successfully!\n";
 }
 
-static void closeSocketAuto(int sock) {
-#if defined(_WIN32) || defined(_WIN64)
-    closesocket((SOCKET)sock);
-#else
-    close(sock);
-#endif
-}
+int main(int argc, char* argv[]) {
+    std::string ip = DEFAULT_IP;
+    int port = DEFAULT_PORT;
+    std::vector<std::string> paths;
 
-static bool parseUint16(const string& s, uint16_t& out) {
-    try {
-        long v = stol(s);
-        if (v < 0 || v > 65535) return false;
-        out = static_cast<uint16_t>(v);
-        return true;
-    }
-    catch (...) {
-        return false;
-    }
-}
-
-static bool prepareDestAddr(const string& ip, uint16_t port, struct sockaddr_in& destAddr) {
-    memset(&destAddr, 0, sizeof(destAddr));
-    destAddr.sin_family = AF_INET;
-    destAddr.sin_port = htons(port);
-#if defined(_WIN32) || defined(_WIN64)
-    int ret = InetPtonA(AF_INET, ip.c_str(), &destAddr.sin_addr);
-    return ret == 1;
-#else
-    return inet_pton(AF_INET, ip.c_str(), &destAddr.sin_addr) == 1;
-#endif
-}
-
-// Структура сущности в манифесте
-struct Entry {
-    string relPath;     // относительный путь (в имени файла) для манифеста
-    string absPath;     // абсолютный путь на диске (для чтения)
-    bool isDir;         // true = директория, false = файл
-    uint64_t size;        // размер файла (0 для директорий)
-    uint32_t crc32;       // CRC32 для файлов
-};
-
-// Манифест: массив каталогов и файлов
-static string makeManifestJson(const vector<Entry>& entries) {
-    stringstream ss;
-    ss << "{\"type\":\"manifest\",\"entries\":[";
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const auto& e = entries[i];
-        if (e.isDir) {
-            ss << "{\"type\":\"dir\",\"name\":\"" << jsonEscape(e.relPath) << "\"}";
+    // Парсинг аргументов командной строки
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-ip") {
+            ip = argv[++i];
+        }
+        else if (arg == "-port") {
+            port = std::stoi(argv[++i]);
         }
         else {
-            ss << "{\"type\":\"file\",\"name\":\"" << jsonEscape(e.relPath)
-                << "\",\"size\":" << e.size
-                << ",\"crc32\":" << e.crc32 << "}";
+            paths.push_back(arg);
         }
-        if (i + 1 < entries.size()) ss << ",";
-    }
-    ss << "]}";
-    return ss.str();
-}
-
-// Функция сборки записей по директории (рекурсивно)
-static bool gatherFromDir(vector<Entry>& out, const string& dirPath) {
-    fs::path root(dirPath);
-    if (!fs::exists(root) || !fs::is_directory(root)) return false;
-    try {
-        for (auto& entry : fs::recursive_directory_iterator(root)) {
-            fs::path rel = fs::relative(entry.path(), root);
-            string relStr = rel.generic_string(); // используется /
-            if (entry.is_directory()) {
-                if (relStr != ".") {
-                    Entry e{ relStr, entry.path().string(), true, 0, 0 };
-                    out.push_back(move(e));
-                }
-            }
-            else if (entry.is_regular_file()) {
-                Entry e{ relStr, entry.path().string(), false,
-                        (uint64_t)fs::file_size(entry.path()), 0 };
-                out.push_back(move(e));
-            }
-        }
-        return true;
-    }
-    catch (...) {
-        return false;
-    }
-}
-
-// Гадание для единичного файла/папки через --files
-static bool gatherFromFilesList(vector<Entry>& out, const string& list) {
-    // В простом варианте: список файлов/папок через точку с запятой
-    size_t pos = 0;
-    auto trim = [](string s) {
-        const char* ws = " \t\r\n";
-        size_t l = s.find_first_not_of(ws);
-        if (l == string::npos) return string{};
-        size_t r = s.find_last_not_of(ws);
-        return s.substr(l, r - l + 1);
-        };
-    while (pos < list.size()) {
-        size_t next = list.find(';', pos);
-        string token = list.substr(pos, next == string::npos ? string::npos : next - pos);
-        token = trim(token);
-        if (!token.empty()) {
-            fs::path p(token);
-            if (fs::exists(p)) {
-                if (fs::is_directory(p)) {
-                    // Рекурсивно добавляем структуру директории
-                    gatherFromDir(out, p.string());
-                }
-                else if (fs::is_regular_file(p)) {
-                    Entry e{ p.filename().string(), p.string(), false,
-                            (uint64_t)fs::file_size(p), 0 };
-                    // relPath здесь - имя файла без пути
-                    e.relPath = p.filename().string();
-                    out.push_back(move(e));
-                }
-            }
-        }
-        if (next == string::npos) break;
-        pos = next + 1;
-    }
-    return true;
-}
-
-// Кросс-платформенная инициализация
-static bool initWinSock() {
-#if defined(_WIN32) || defined(_WIN64)
-    return WSAStartup(MAKEWORD(2, 2), new WSADATA) == 0;
-#else
-    return true;
-#endif
-}
-
-int main(int argc, char** argv) {
-    // Параметры
-    string portStr, destIp, srcDir, filesList;
-    for (int i = 1; i < argc; ++i) {
-        string a = argv[i];
-        if (a == "--port" && i + 1 < argc) portStr = argv[++i];
-        else if (a == "--dest-ip" && i + 1 < argc) destIp = argv[++i];
-        else if (a == "--src-dir" && i + 1 < argc) srcDir = argv[++i];
-        else if (a == "--files" && i + 1 < argc) filesList = argv[++i];
     }
 
-    if (portStr.empty() || destIp.empty() || (srcDir.empty() && filesList.empty())) {
-        fprintf(stderr, "Usage: server --port <port> --dest-ip <ip> [--src-dir <dir> | --files \"p1;p2\"]\n");
+    if (paths.empty()) {
+        std::cerr << "Usage: transmitter -ip <IP> -port <PORT> <path1> [path2] ...\n";
+        std::cerr << "Example: transmitter -ip 127.0.0.1 -port 9000 \"D:\\Projects\\file.txt\"\n";
         return 1;
     }
 
-    uint16_t port;
-    if (!parseUint16(portStr, port)) {
-        fprintf(stderr, "Invalid port: %s\n", portStr.c_str());
+    // Собираем все файлы из указанных путей
+    std::vector<std::string> all_files;
+    for (const auto& path : paths) {
+        collect_files(path, all_files);
+    }
+
+    if (all_files.empty()) {
+        std::cerr << "No files found in specified paths.\n";
         return 1;
     }
 
-    // Сбор файлов/директорий
-    vector<Entry> entries;
-    if (!srcDir.empty()) {
-        if (!gatherFromDir(entries, srcDir)) {
-            fprintf(stderr, "Failed to read directory: %s\n", srcDir.c_str());
-            return 1;
-        }
-    }
-    else {
-        if (!gatherFromFilesList(entries, filesList)) {
-            fprintf(stderr, "Failed to parse files list: %s\n", filesList.c_str());
-            return 1;
-        }
+    std::cout << "Found " << all_files.size() << " files to send.\n";
+
+    // Отправляем каждый файл с нумерацией
+    for (size_t i = 0; i < all_files.size(); ++i) {
+        send_file(ip, port, all_files[i], static_cast<int>(i + 1));
     }
 
-    // Сортировка по относительному пути для детерминированности
-    sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-        return a.relPath < b.relPath;
-        });
-
-    // Вычисляем CRC32 для файлов
-    for (auto& e : entries) {
-        if (!e.isDir) {
-            e.crc32 = computeFileCRC32(e.absPath);
-        }
-    }
-
-    // Инициализация сокетов
-    if (!initSockets()) {
-        fprintf(stderr, "Failed to initialize sockets.\n");
-        return 1;
-    }
-
-#if defined(_WIN32) || defined(_WIN64)
-    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-#else
-    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-#endif
-    if (sock < 0) {
-        perror("socket");
-        closeSockets();
-        return 1;
-    }
-
-    struct sockaddr_in destAddr;
-    if (!prepareDestAddr(destIp, port, destAddr)) {
-        fprintf(stderr, "Invalid destination address: %s\n", destIp.c_str());
-        closeSocketAuto(sock);
-        closeSockets();
-        return 1;
-    }
-
-    // Рекомендовано: идемпотентная отправка — повторные проходы
-    string manifestJson;
-    string manifest;
-    const size_t numEntries = entries.size();
-
-    // Передача в несколько проходов
-    for (int pass = 0; pass < MAX_RETRIES; ++pass) {
-        if (pass == 0) {
-            // формируем манифест
-            manifestJson = makeManifestJson(entries);
-            manifest = manifestJson;
-#if defined(_WIN32) || defined(_WIN64)
-            int res = sendto((SOCKET)sock, manifest.data(), (int)manifest.size(), 0,
-                (struct sockaddr*)&destAddr, sizeof(destAddr));
-            if (res == SOCKET_ERROR) {
-                fprintf(stderr, "sendto manifest failed, error: %d\n", WSAGetLastError());
-                closeSocketAuto(sock);
-                closeSockets();
-                return 1;
-            }
-#else
-            ssize_t res = sendto(sock, manifest.data(), manifest.size(), 0,
-                (struct sockaddr*)&destAddr, sizeof(destAddr));
-            if (res < 0) {
-                perror("sendto manifest");
-                closeSocketAuto(sock);
-                closeSockets();
-                return 1;
-            }
-#endif
-        }
-
-        // Передача файлов (только файлы, директории без данных)
-        for (const auto& e : entries) {
-            if (e.isDir) continue; // для директорий данных нет
-            ifstream in(e.absPath, ios::binary);
-            if (!in) {
-                cerr << "Cannot open " << e.absPath << endl;
-                continue;
-            }
-
-            uint64_t offset = 0;
-            char buffer[CHUNK_SIZE];
-            while (in) {
-                in.read(buffer, CHUNK_SIZE);
-                streamsize n = in.gcount();
-                if (n <= 0) break;
-
-                string header = makeDataHeader(e.relPath, offset, static_cast<uint32_t>(n));
-                string payload = header;
-                payload.append(buffer, static_cast<size_t>(n));
-
-#if defined(_WIN32) || defined(_WIN64)
-                int sent = sendto((SOCKET)sock, payload.data(), (int)payload.size(), 0,
-                    (struct sockaddr*)&destAddr, sizeof(destAddr));
-                if (sent == SOCKET_ERROR) {
-                    fprintf(stderr, "sendto data failed, error: %d\n", WSAGetLastError());
-                    in.close();
-                    closeSocketAuto(sock);
-                    closeSockets();
-                    return 1;
-                }
-#else
-                ssize_t sent = sendto(sock, payload.data(), payload.size(), 0,
-                    (struct sockaddr*)&destAddr, sizeof(destAddr));
-                if (sent < 0) {
-                    perror("sendto data");
-                    in.close();
-                    closeSocketAuto(sock);
-                    closeSockets();
-                    return 1;
-                }
-#endif
-
-                offset += static_cast<uint64_t>(n);
-            }
-            in.close();
-        }
-
-        if (pass < MAX_RETRIES - 1) {
-            sleepMs(DELAY_MS);
-        }
-    }
-
-    // DONE после последнего прохода
-#if defined(_WIN32) || defined(_WIN64)
-    const char* doneStr = "DONE\n";
-    int doneRes = sendto((SOCKET)sock, doneStr, (int)strlen(doneStr), 0,
-        (struct sockaddr*)&destAddr, sizeof(destAddr));
-    if (doneRes == SOCKET_ERROR) {
-        fprintf(stderr, "sendto DONE failed, error: %d\n", WSAGetLastError());
-        closeSocketAuto(sock);
-        closeSockets();
-        return 1;
-    }
-#else
-    const char* doneStr = "DONE\n";
-    ssize_t doneRes = sendto(sock, doneStr, strlen(doneStr), 0,
-        (struct sockaddr*)&destAddr, sizeof(destAddr));
-    if (doneRes < 0) {
-        perror("sendto DONE");
-        closeSocketAuto(sock);
-        closeSockets();
-        return 1;
-    }
-#endif
-
-    closeSocketAuto(sock);
-    closeSockets();
     return 0;
 }
